@@ -29,6 +29,12 @@ namespace TaskbarVolumeScroll
         [DllImport("user32.dll")]
         internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -238,7 +244,7 @@ namespace TaskbarVolumeScroll
                 {
                     Rectangle fakeThumb = new Rectangle(800, 780, 240, 210);
                     string explorerExe = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-                    osd.ShowVolume(65, false, true, explorerExe, fakeThumb, Rectangle.Empty, 920, 1050, true);
+                    osd.ShowVolume(65, false, true, explorerExe, "master", null, 920, 1050);
 
                     DateTime end = DateTime.UtcNow.AddMilliseconds(220);
                     while (DateTime.UtcNow < end)
@@ -345,6 +351,44 @@ namespace TaskbarVolumeScroll
         public SurfaceKind Surface;
     }
 
+    internal class HotkeyWindow : NativeWindow, IDisposable
+    {
+        private const int WM_HOTKEY = 0x0312;
+        private const int HOTKEY_ID = 1;
+        private const uint MOD_ALT = 0x0001;
+        private const uint MOD_SHIFT = 0x0004;
+        private const uint MOD_NOREPEAT = 0x4000;
+
+        private readonly Action _onPressed;
+        private bool _registered;
+
+        public HotkeyWindow(Action onPressed)
+        {
+            _onPressed = onPressed;
+            CreateHandle(new CreateParams());
+            _registered = Program.RegisterHotKey(Handle, HOTKEY_ID, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, (uint)Keys.V);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID && _onPressed != null)
+            {
+                _onPressed();
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (_registered)
+            {
+                Program.UnregisterHotKey(Handle, HOTKEY_ID);
+                _registered = false;
+            }
+            DestroyHandle();
+        }
+    }
+
     internal class ActiveTargetContext
     {
         public TaskbarTarget Target;
@@ -370,6 +414,7 @@ namespace TaskbarVolumeScroll
         private readonly object _activeLock = new object();
         private ActiveTargetContext _activeContext;
         private TrayMixerForm _mixerForm;
+        private readonly HotkeyWindow _hotkeyWindow;
 
         private Point _lastHoverPoint = Point.Empty;
         private Point _lastDockScrollPoint = Point.Empty;
@@ -404,6 +449,9 @@ namespace TaskbarVolumeScroll
 
             _osd.OnSliderVolumeChanged = OnSliderVolumeChanged;
             _osd.OnMuteToggled = OnMuteToggled;
+            _osd.OnAppSelected = OnAppSelectedFromOsd;
+
+            _hotkeyWindow = new HotkeyWindow(OpenMixerPopup);
 
             _queue = new BlockingCollection<WorkItem>();
             _workerThread = new Thread(WorkerLoop);
@@ -466,7 +514,7 @@ namespace TaskbarVolumeScroll
 
             menu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem mixerItem = new ToolStripMenuItem("Открыть микшер");
+            ToolStripMenuItem mixerItem = new ToolStripMenuItem("Открыть микшер (Alt+Shift+V)");
             mixerItem.Click += delegate
             {
                 OpenMixerPopup();
@@ -746,6 +794,104 @@ namespace TaskbarVolumeScroll
             }
         }
 
+        private static List<OsdAppItem> BuildOsdAppItems(List<AudioSessionInfo> sessions)
+        {
+            List<OsdAppItem> items = new List<OsdAppItem>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (sessions != null)
+            {
+                for (int i = 0; i < sessions.Count; i++)
+                {
+                    AudioSessionInfo s = sessions[i];
+                    if (string.IsNullOrEmpty(s.ProcessName)) continue;
+                    if (string.Equals(s.ProcessName, "wallpaper64", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(s.ProcessName, "wallpaper32", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(s.ProcessName, "Glass Dock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (seen.Contains(s.ProcessName)) continue;
+                    seen.Add(s.ProcessName);
+
+                    OsdAppItem it = new OsdAppItem();
+                    it.Key = "app:" + s.ProcessName.ToLowerInvariant();
+                    it.Label = !string.IsNullOrEmpty(s.FileDescription) ? s.FileDescription : s.ProcessName;
+                    it.ExePath = s.ExecutablePath;
+                    it.ProcessId = s.ProcessId;
+                    it.ProcessName = s.ProcessName;
+                    it.IsMaster = false;
+                    items.Add(it);
+                }
+            }
+
+            OsdAppItem master = new OsdAppItem();
+            master.Key = "master";
+            master.Label = "Системная громкость";
+            master.ExePath = string.Empty;
+            master.ProcessId = 0;
+            master.ProcessName = string.Empty;
+            master.IsMaster = true;
+            items.Add(master);
+            return items;
+        }
+
+        private void OnAppSelectedFromOsd(OsdAppItem item)
+        {
+            if (item == null || _exiting) return;
+            _lastScrollTime = DateTime.UtcNow;
+
+            ActiveTargetContext ctx = new ActiveTargetContext();
+            if (item.IsMaster)
+            {
+                ctx.Target = null;
+                ctx.IsMaster = true;
+                ctx.IdentityKey = "master";
+                ctx.CachedAtUtc = DateTime.UtcNow;
+                lock (_activeLock)
+                {
+                    _activeContext = ctx;
+                }
+
+                float mv;
+                bool mm;
+                if (_audio.GetMasterVolume(out mv, out mm))
+                {
+                    List<OsdAppItem> items = BuildOsdAppItems(_audio.ListSessions());
+                    Point p = Cursor.Position;
+                    ShowOsdAsync((int)Math.Round(mv * 100.0), mm, true, string.Empty, "master", items, p.X, p.Y);
+                }
+            }
+            else
+            {
+                TaskbarTarget t = new TaskbarTarget();
+                t.IsAppButton = true;
+                t.Surface = SurfaceKind.OsdPopup;
+                t.FriendlyName = item.Label;
+                t.IconExePath = item.ExePath;
+                if (item.ProcessId != 0) t.ProcessIds.Add(item.ProcessId);
+                if (!string.IsNullOrEmpty(item.ExePath)) t.ExecutablePaths.Add(item.ExePath);
+                if (!string.IsNullOrEmpty(item.ProcessName)) t.ProcessNames.Add(item.ProcessName);
+
+                ctx.Target = t;
+                ctx.IsMaster = false;
+                ctx.IdentityKey = item.Key;
+                ctx.CachedAtUtc = DateTime.UtcNow;
+                lock (_activeLock)
+                {
+                    _activeContext = ctx;
+                }
+
+                float av;
+                bool am;
+                List<AudioSessionInfo> sessions = _audio.ListSessions();
+                bool ok = _audio.GetSessionsVolume(t.ProcessIds, t.ExecutablePaths, t.ProcessNames, out av, out am);
+                List<OsdAppItem> items = BuildOsdAppItems(sessions);
+                Point p = Cursor.Position;
+                ShowOsdAsync((int)Math.Round(av * 100.0), am, ok, item.ExePath, item.Key, items, p.X, p.Y);
+            }
+        }
+
         private void OnSliderVolumeChanged(int percent)
         {
             if (_exiting) return;
@@ -981,8 +1127,8 @@ namespace TaskbarVolumeScroll
                     }
 
                     int pct = (int)Math.Round(vol * 100.0);
-                    Rectangle thumbRect = TaskbarInspector.GetWin11XamlThumbnailRectViaUia3(x);
-                    ShowOsdAsync(pct, muted, true, target.IconExePath, thumbRect, target.ButtonRect, x, y, true);
+                    string selKey = target.ProcessNames.Count > 0 ? ("app:" + new List<string>(target.ProcessNames)[0].ToLowerInvariant()) : string.Empty;
+                    ShowOsdAsync(pct, muted, true, target.IconExePath, selKey, BuildOsdAppItems(sessions), x, y);
                 }
                 else
                 {
@@ -1022,9 +1168,45 @@ namespace TaskbarVolumeScroll
                     {
                         _activeContext = masterCtx;
                     }
-                    ShowOsdAsync((int)Math.Round(mVol * 100.0), mMuted, true, string.Empty, Rectangle.Empty, Rectangle.Empty, x, y, false);
+                    List<OsdAppItem> items = BuildOsdAppItems(_audio.ListSessions());
+                    ShowOsdAsync((int)Math.Round(mVol * 100.0), mMuted, true, string.Empty, "master", items, x, y);
                 }
                 return;
+            }
+
+            // If scrolling directly on an app icon in the OSD app-switcher strip, switch to that app first
+            if (surface == SurfaceKind.OsdPopup)
+            {
+                OsdAppItem hoveredApp = _osd.GetAppItemAtScreenPoint(x, y);
+                if (hoveredApp != null)
+                {
+                    ActiveTargetContext switched = new ActiveTargetContext();
+                    if (hoveredApp.IsMaster)
+                    {
+                        switched.IsMaster = true;
+                        switched.IdentityKey = "master";
+                        switched.CachedAtUtc = DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        TaskbarTarget t = new TaskbarTarget();
+                        t.IsAppButton = true;
+                        t.Surface = SurfaceKind.OsdPopup;
+                        t.FriendlyName = hoveredApp.Label;
+                        t.IconExePath = hoveredApp.ExePath;
+                        if (hoveredApp.ProcessId != 0) t.ProcessIds.Add(hoveredApp.ProcessId);
+                        if (!string.IsNullOrEmpty(hoveredApp.ExePath)) t.ExecutablePaths.Add(hoveredApp.ExePath);
+                        if (!string.IsNullOrEmpty(hoveredApp.ProcessName)) t.ProcessNames.Add(hoveredApp.ProcessName);
+                        switched.Target = t;
+                        switched.IsMaster = false;
+                        switched.IdentityKey = hoveredApp.Key;
+                        switched.CachedAtUtc = DateTime.UtcNow;
+                    }
+                    lock (_activeLock)
+                    {
+                        _activeContext = switched;
+                    }
+                }
             }
 
             uint fgPid;
@@ -1070,7 +1252,8 @@ namespace TaskbarVolumeScroll
                 {
                     if (_audio.AdjustMasterVolume(deltaPercent, out newVol, out isMuted))
                     {
-                        ShowOsdAsync((int)Math.Round(newVol * 100.0), isMuted, true, string.Empty, Rectangle.Empty, Rectangle.Empty, x, y, false);
+                        List<OsdAppItem> items = BuildOsdAppItems(_audio.ListSessions());
+                        ShowOsdAsync((int)Math.Round(newVol * 100.0), isMuted, true, string.Empty, "master", items, x, y);
                     }
                 }
                 else if (active.Target != null)
@@ -1091,10 +1274,9 @@ namespace TaskbarVolumeScroll
                         {
                             active.Target.IconExePath = iconPath;
                         }
-                        Rectangle thumbRect = active.Target.Surface == SurfaceKind.ThirdPartyDock
-                            ? Rectangle.Empty
-                            : TaskbarInspector.GetWin11XamlThumbnailRectViaUia3(x);
-                        ShowOsdAsync((int)Math.Round(newVol * 100.0), isMuted, true, iconPath, thumbRect, active.Target.ButtonRect, x, y, true);
+                        List<OsdAppItem> items = BuildOsdAppItems(_audio.ListSessions());
+                        string selKey = active.Target.ProcessNames.Count > 0 ? ("app:" + new List<string>(active.Target.ProcessNames)[0].ToLowerInvariant()) : active.IdentityKey;
+                        ShowOsdAsync((int)Math.Round(newVol * 100.0), isMuted, true, iconPath, selKey, items, x, y);
                     }
                 }
                 return;
@@ -1141,8 +1323,8 @@ namespace TaskbarVolumeScroll
                 }
 
                 int pct = (int)Math.Round(newVol * 100.0);
-                Rectangle thumbRect = TaskbarInspector.GetWin11XamlThumbnailRectViaUia3(x);
-                ShowOsdAsync(pct, isMuted, adjusted, target.IconExePath, thumbRect, target.ButtonRect, x, y, true);
+                string selKey = target.ProcessNames.Count > 0 ? ("app:" + new List<string>(target.ProcessNames)[0].ToLowerInvariant()) : string.Empty;
+                ShowOsdAsync(pct, isMuted, adjusted, target.IconExePath, selKey, BuildOsdAppItems(sessions), x, y);
             }
             else if (surface == SurfaceKind.ThirdPartyDock)
             {
@@ -1170,10 +1352,11 @@ namespace TaskbarVolumeScroll
                         out newVol,
                         out isMuted))
                     {
+                        string selKey = "app:" + activeSession.ProcessName.ToLowerInvariant();
                         ActiveTargetContext ctx = new ActiveTargetContext();
                         ctx.Target = dockTarget;
                         ctx.IsMaster = false;
-                        ctx.IdentityKey = "dock:" + activeSession.ProcessName.ToLowerInvariant();
+                        ctx.IdentityKey = selKey;
                         ctx.CachedAtUtc = DateTime.UtcNow;
                         lock (_activeLock)
                         {
@@ -1181,12 +1364,11 @@ namespace TaskbarVolumeScroll
                         }
 
                         int pct = (int)Math.Round(newVol * 100.0);
-                        ShowOsdAsync(pct, isMuted, true, dockTarget.IconExePath, Rectangle.Empty, Rectangle.Empty, x, y, true);
+                        ShowOsdAsync(pct, isMuted, true, dockTarget.IconExePath, selKey, BuildOsdAppItems(sessions), x, y);
                     }
                 }
                 else
                 {
-                    // No app is actively playing audio right now -> fall back cleanly to Master Volume
                     float newVol;
                     bool isMuted;
                     if (_audio.AdjustMasterVolume(deltaPercent, out newVol, out isMuted))
@@ -1202,7 +1384,7 @@ namespace TaskbarVolumeScroll
                         }
 
                         int pct = (int)Math.Round(newVol * 100.0);
-                        ShowOsdAsync(pct, isMuted, true, string.Empty, Rectangle.Empty, Rectangle.Empty, x, y, false);
+                        ShowOsdAsync(pct, isMuted, true, string.Empty, "master", BuildOsdAppItems(sessions), x, y);
                     }
                 }
             }
@@ -1223,7 +1405,7 @@ namespace TaskbarVolumeScroll
                     }
 
                     int pct = (int)Math.Round(newVol * 100.0);
-                    ShowOsdAsync(pct, isMuted, true, string.Empty, Rectangle.Empty, Rectangle.Empty, x, y, false);
+                    ShowOsdAsync(pct, isMuted, true, string.Empty, "master", BuildOsdAppItems(sessions), x, y);
                 }
             }
         }
@@ -1291,7 +1473,7 @@ namespace TaskbarVolumeScroll
             }
         }
 
-        private void ShowOsdAsync(int percent, bool isMuted, bool hasAudio, string iconExePath, Rectangle thumbRect, Rectangle buttonRect, int x, int y, bool hasPreviewWindow)
+        private void ShowOsdAsync(int percent, bool isMuted, bool hasAudio, string iconExePath, string selectedKey, List<OsdAppItem> appItems, int x, int y)
         {
             if (_exiting || _uiMarshal.IsDisposed || !_uiMarshal.IsHandleCreated) return;
 
@@ -1301,7 +1483,7 @@ namespace TaskbarVolumeScroll
                 {
                     if (!_exiting && !_osd.IsDisposed)
                     {
-                        _osd.ShowVolume(percent, isMuted, hasAudio, iconExePath, thumbRect, buttonRect, x, y, hasPreviewWindow);
+                        _osd.ShowVolume(percent, isMuted, hasAudio, iconExePath, selectedKey, appItems, x, y);
                     }
                 });
             }
@@ -1391,6 +1573,7 @@ namespace TaskbarVolumeScroll
         protected override void ExitThreadCore()
         {
             _exiting = true;
+            _hotkeyWindow.Dispose();
             _hoverTimer.Stop();
             _hoverTimer.Dispose();
             if (_mixerForm != null && !_mixerForm.IsDisposed)
