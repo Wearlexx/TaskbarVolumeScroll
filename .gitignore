@@ -1,0 +1,14 @@
+# Compiled binaries and debug symbols
+*.exe
+*.pdb
+*.dll
+
+# Local settings and logs
+*.ini
+*.log
+*.user
+
+# Build / IDE folders
+bin/
+obj/
+.vs/
