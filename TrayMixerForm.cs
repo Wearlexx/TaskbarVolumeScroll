@@ -89,6 +89,10 @@ namespace TaskbarVolumeScroll
             for (int i = 0; i < sessions.Count; i++)
             {
                 AudioSessionInfo s = sessions[i];
+                if (string.Equals(s.ProcessName, "Glass Dock", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
                 MixerRow r = new MixerRow();
                 r.IsMaster = false;
                 r.ProcessId = s.ProcessId;
