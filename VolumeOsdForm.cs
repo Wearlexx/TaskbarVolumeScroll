@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -9,6 +10,17 @@ using System.Windows.Forms;
 
 namespace TaskbarVolumeScroll
 {
+    public class OsdAppItem
+    {
+        public string Key;
+        public string Label;
+        public string ExePath;
+        public uint ProcessId;
+        public string ProcessName;
+        public bool IsMaster;
+        public Rectangle HitRect;
+    }
+
     public class VolumeOsdForm : Form
     {
         private const int WS_EX_LAYERED = 0x00080000;
@@ -26,15 +38,17 @@ namespace TaskbarVolumeScroll
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOACTIVATE = 0x0010;
 
-        private const int SliderWidth = 46;
+        private const int SliderColumnWidth = 46;
         private const int DefaultHeight = 176;
-        private const int MinHeight = 136;
-        private const int MaxHeight = 200;
         private const int TrackWidth = 6;
         private const int TrackTop = 26;
         private const int TrackBottomPadding = 38;
         private const int HitStripWidth = 34;
-        private const int IconSize = 26;
+        private const int MainIconSize = 26;
+        private const int StripIconSize = 22;
+        private const int StripIconStep = 30;
+        private const int StripRightGap = 8;
+        private const int MaxStripItems = 6;
 
         private const uint SHGFI_ICON = 0x000000100;
         private const uint SHGFI_LARGEICON = 0x000000000;
@@ -123,8 +137,10 @@ namespace TaskbarVolumeScroll
         private bool _isDragging = false;
         private bool _isMouseOver = false;
 
-        private string _cachedIconPath = string.Empty;
-        private Bitmap _cachedIcon = null;
+        private string _selectedExePath = string.Empty;
+        private string _selectedKey = string.Empty;
+        private readonly List<OsdAppItem> _appItems = new List<OsdAppItem>();
+        private readonly Dictionary<string, Bitmap> _iconCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
 
         private double _currentAlpha = 0.0;
         private double _targetAlpha = 0.0;
@@ -140,6 +156,7 @@ namespace TaskbarVolumeScroll
 
         public Action<int> OnSliderVolumeChanged;
         public Action OnMuteToggled;
+        public Action<OsdAppItem> OnAppSelected;
 
         public bool LastPresentSucceeded { get; private set; }
         public int LastPresentError { get; private set; }
@@ -160,7 +177,7 @@ namespace TaskbarVolumeScroll
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
             TopMost = true;
-            Size = new Size(SliderWidth, DefaultHeight);
+            Size = new Size(SliderColumnWidth, DefaultHeight);
 
             _labelFont = new Font("Segoe UI", 8.0f, FontStyle.Bold);
 
@@ -184,7 +201,15 @@ namespace TaskbarVolumeScroll
             }
         }
 
-        public void ShowVolume(int percent, bool isMuted, bool hasAudio, string iconExePath, Rectangle thumbRect, Rectangle buttonRect, int cursorX, int cursorY, bool hasPreviewWindow)
+        public void ShowVolume(
+            int percent,
+            bool isMuted,
+            bool hasAudio,
+            string iconExePath,
+            string selectedKey,
+            List<OsdAppItem> appItems,
+            int cursorX,
+            int cursorY)
         {
             if (!_isDragging)
             {
@@ -211,12 +236,31 @@ namespace TaskbarVolumeScroll
                 _needsRender = true;
             }
 
-            if (UpdateIcon(iconExePath))
+            string normExe = iconExePath ?? string.Empty;
+            if (!string.Equals(_selectedExePath, normExe, StringComparison.OrdinalIgnoreCase))
             {
+                _selectedExePath = normExe;
                 _needsRender = true;
             }
 
-            UpdatePosition(thumbRect, buttonRect, cursorX, cursorY, hasPreviewWindow);
+            string normKey = selectedKey ?? string.Empty;
+            if (!string.Equals(_selectedKey, normKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _selectedKey = normKey;
+                _needsRender = true;
+            }
+
+            _appItems.Clear();
+            if (appItems != null)
+            {
+                int count = Math.Min(appItems.Count, MaxStripItems);
+                for (int i = 0; i < count; i++)
+                {
+                    _appItems.Add(appItems[i]);
+                }
+            }
+
+            UpdatePosition(cursorX, cursorY);
 
             _targetAlpha = 1.0;
             if (!Visible)
@@ -236,21 +280,8 @@ namespace TaskbarVolumeScroll
                 _animTimer.Start();
             }
 
+            _needsRender = true;
             RenderLayered();
-        }
-
-        public void RepositionOnly(Rectangle thumbRect, Rectangle buttonRect, int cursorX, int cursorY)
-        {
-            if (!Visible && _targetAlpha <= 0.0)
-            {
-                return;
-            }
-            if (UpdatePosition(thumbRect, buttonRect, cursorX, cursorY, true))
-            {
-                _needsRender = true;
-                RenderLayered();
-            }
-            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
 
         public void UpdateVolumeValue(int percent, bool isMuted, bool hasAudio)
@@ -286,6 +317,24 @@ namespace TaskbarVolumeScroll
             }
         }
 
+        public OsdAppItem GetAppItemAtScreenPoint(int screenX, int screenY)
+        {
+            if (!Visible || _currentPosRect.IsEmpty)
+            {
+                return null;
+            }
+            int lx = screenX - _currentPosRect.X;
+            int ly = screenY - _currentPosRect.Y;
+            for (int i = 0; i < _appItems.Count; i++)
+            {
+                if (_appItems[i].HitRect.Contains(lx, ly))
+                {
+                    return _appItems[i];
+                }
+            }
+            return null;
+        }
+
         public void FadeOut()
         {
             if (!Visible && _targetAlpha <= 0.0)
@@ -302,34 +351,63 @@ namespace TaskbarVolumeScroll
             }
         }
 
-        private bool UpdateIcon(string iconExePath)
+        private int ComputeStripItemCount()
         {
-            string normalized = iconExePath ?? string.Empty;
-            if (string.Equals(_cachedIconPath, normalized, StringComparison.OrdinalIgnoreCase))
+            // Only show the strip when there is at least 1 other app/master to switch to
+            return _appItems.Count > 1 ? _appItems.Count : 0;
+        }
+
+        private bool UpdatePosition(int cursorX, int cursorY)
+        {
+            Screen screen = Screen.FromPoint(new Point(cursorX, cursorY));
+            Rectangle bounds = screen.Bounds;
+
+            int stripCount = ComputeStripItemCount();
+            int stripW = stripCount > 0 ? (stripCount * StripIconStep + StripRightGap) : 0;
+            int totalW = SliderColumnWidth + stripW;
+
+            // Right edge stays pinned at the exact same bottom-right position regardless of strip width
+            int x = bounds.Right - totalW - 18;
+            int y = bounds.Bottom - DefaultHeight - 86;
+
+            Rectangle nextRect = new Rectangle(x, y, totalW, DefaultHeight);
+            if (nextRect != _currentPosRect)
             {
-                return false;
+                _currentPosRect = nextRect;
+                Size = new Size(nextRect.Width, nextRect.Height);
+                Location = new Point(nextRect.X, nextRect.Y);
+                return true;
+            }
+            return false;
+        }
+
+        private Bitmap GetIconBitmap(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath))
+            {
+                return null;
             }
 
-            _cachedIconPath = normalized;
-            if (_cachedIcon != null)
+            Bitmap cached;
+            if (_iconCache.TryGetValue(exePath, out cached))
             {
-                _cachedIcon.Dispose();
-                _cachedIcon = null;
+                return cached;
             }
 
-            if (!string.IsNullOrEmpty(normalized) && File.Exists(normalized))
+            Bitmap bmp = null;
+            if (File.Exists(exePath))
             {
                 try
                 {
                     SHFILEINFO shfi;
-                    IntPtr res = SHGetFileInfo(normalized, 0, out shfi, (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICON | SHGFI_LARGEICON);
+                    IntPtr res = SHGetFileInfo(exePath, 0, out shfi, (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICON | SHGFI_LARGEICON);
                     if (res != IntPtr.Zero && shfi.hIcon != IntPtr.Zero)
                     {
                         try
                         {
                             using (Icon ico = Icon.FromHandle(shfi.hIcon))
                             {
-                                _cachedIcon = ico.ToBitmap();
+                                bmp = ico.ToBitmap();
                             }
                         }
                         finally
@@ -342,15 +420,15 @@ namespace TaskbarVolumeScroll
                 {
                 }
 
-                if (_cachedIcon == null)
+                if (bmp == null)
                 {
                     try
                     {
-                        using (Icon ico = Icon.ExtractAssociatedIcon(normalized))
+                        using (Icon ico = Icon.ExtractAssociatedIcon(exePath))
                         {
                             if (ico != null)
                             {
-                                _cachedIcon = ico.ToBitmap();
+                                bmp = ico.ToBitmap();
                             }
                         }
                     }
@@ -360,27 +438,8 @@ namespace TaskbarVolumeScroll
                 }
             }
 
-            return true;
-        }
-
-        private bool UpdatePosition(Rectangle thumbRect, Rectangle buttonRect, int cursorX, int cursorY, bool hasPreviewWindow)
-        {
-            // Fixed, unobtrusive spot on the active monitor: bottom-right corner, cleanly above taskbar/dock
-            Screen screen = Screen.FromPoint(new Point(cursorX, cursorY));
-            Rectangle bounds = screen.Bounds;
-
-            int x = bounds.Right - SliderWidth - 18;
-            int y = bounds.Bottom - DefaultHeight - 86;
-
-            Rectangle nextRect = new Rectangle(x, y, SliderWidth, DefaultHeight);
-            if (nextRect != _currentPosRect)
-            {
-                _currentPosRect = nextRect;
-                Size = new Size(nextRect.Width, nextRect.Height);
-                Location = new Point(nextRect.X, nextRect.Y);
-                return true;
-            }
-            return false;
+            _iconCache[exePath] = bmp;
+            return bmp;
         }
 
         private void OnAnimTick(object sender, EventArgs e)
@@ -391,26 +450,18 @@ namespace TaskbarVolumeScroll
             if (dt <= 0.0) dt = 0.016;
             if (dt > 0.08) dt = 0.08;
 
-            // Smooth ~110ms fade-in / ~130ms fade-out
             double speed = _targetAlpha > _currentAlpha ? (1.0 / 0.11) : (1.0 / 0.13);
             if (_currentAlpha < _targetAlpha)
             {
                 _currentAlpha += dt * speed;
-                if (_currentAlpha >= _targetAlpha)
-                {
-                    _currentAlpha = _targetAlpha;
-                }
+                if (_currentAlpha >= _targetAlpha) _currentAlpha = _targetAlpha;
             }
             else if (_currentAlpha > _targetAlpha)
             {
                 _currentAlpha -= dt * speed;
-                if (_currentAlpha <= _targetAlpha)
-                {
-                    _currentAlpha = _targetAlpha;
-                }
+                if (_currentAlpha <= _targetAlpha) _currentAlpha = _targetAlpha;
             }
 
-            // Smooth exponential interpolation of slider level (instant when dragging)
             if (_isDragging)
             {
                 _displayPercent = _percent;
@@ -475,6 +526,9 @@ namespace TaskbarVolumeScroll
                 return;
             }
 
+            int sliderLeft = w - SliderColumnWidth;
+            int sliderCenterX = sliderLeft + (SliderColumnWidth / 2);
+
             using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
             {
                 using (Graphics g = Graphics.FromImage(bmp))
@@ -484,11 +538,65 @@ namespace TaskbarVolumeScroll
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
 
-                    // Invisible alpha=1 hit strip so thin slider is effortless to grab & drag
-                    int hitX = (w - HitStripWidth) / 2;
+                    // Invisible alpha=1 hit strip behind vertical slider
+                    int hitX = sliderLeft + (SliderColumnWidth - HitStripWidth) / 2;
                     using (SolidBrush hitBrush = new SolidBrush(Color.FromArgb(1, 0, 0, 0)))
                     {
                         g.FillRectangle(hitBrush, hitX, 0, HitStripWidth, h);
+                    }
+
+                    // Optional floating app-switcher strip to the left of the bottom icon
+                    int stripCount = ComputeStripItemCount();
+                    for (int i = 0; i < _appItems.Count; i++)
+                    {
+                        _appItems[i].HitRect = Rectangle.Empty;
+                    }
+
+                    if (stripCount > 0)
+                    {
+                        int stripY = h - 34;
+                        int stripW = stripCount * StripIconStep;
+                        int stripStartX = sliderLeft - StripRightGap - stripW;
+
+                        using (SolidBrush hitBrush = new SolidBrush(Color.FromArgb(1, 0, 0, 0)))
+                        {
+                            g.FillRectangle(hitBrush, stripStartX - 2, stripY - 2, stripW + 6, StripIconSize + 12);
+                        }
+
+                        for (int i = 0; i < stripCount; i++)
+                        {
+                            OsdAppItem item = _appItems[i];
+                            int ix = stripStartX + i * StripIconStep + (StripIconStep - StripIconSize) / 2;
+                            int iy = stripY + 3;
+                            Rectangle iconRect = new Rectangle(ix, iy, StripIconSize, StripIconSize);
+                            Rectangle haloRect = new Rectangle(ix - 3, iy - 3, StripIconSize + 6, StripIconSize + 6);
+                            item.HitRect = new Rectangle(ix - 4, iy - 4, StripIconSize + 8, StripIconSize + 8);
+
+                            bool isSelected = string.Equals(item.Key, _selectedKey, StringComparison.OrdinalIgnoreCase);
+
+                            using (SolidBrush haloBrush = new SolidBrush(Color.FromArgb(isSelected ? 150 : 90, 0, 0, 0)))
+                            {
+                                g.FillEllipse(haloBrush, haloRect);
+                            }
+
+                            Bitmap itemBmp = item.IsMaster ? null : GetIconBitmap(item.ExePath);
+                            if (itemBmp != null)
+                            {
+                                g.DrawImage(itemBmp, iconRect);
+                            }
+                            else
+                            {
+                                DrawMiniSpeaker(g, iconRect, false);
+                            }
+
+                            if (isSelected)
+                            {
+                                using (Pen selPen = new Pen(Color.FromArgb(56, 189, 248), 1.8f))
+                                {
+                                    g.DrawEllipse(selPen, haloRect);
+                                }
+                            }
+                        }
                     }
 
                     // Top compact percentage label
@@ -510,8 +618,8 @@ namespace TaskbarVolumeScroll
                         labelColor = Color.FromArgb(248, 250, 252);
                     }
 
-                    RectangleF textRect = new RectangleF(0, 2, w, 19);
-                    RectangleF shadowRect = new RectangleF(0, 3, w, 19);
+                    RectangleF textRect = new RectangleF(sliderLeft, 2, SliderColumnWidth, 19);
+                    RectangleF shadowRect = new RectangleF(sliderLeft, 3, SliderColumnWidth, 19);
                     StringFormat sf = new StringFormat();
                     sf.Alignment = StringAlignment.Center;
                     sf.LineAlignment = StringAlignment.Center;
@@ -525,7 +633,7 @@ namespace TaskbarVolumeScroll
                     sf.Dispose();
 
                     // Vertical track geometry
-                    int trackX = (w - TrackWidth) / 2;
+                    int trackX = sliderCenterX - (TrackWidth / 2);
                     int trackBottom = h - TrackBottomPadding;
                     int trackH = trackBottom - TrackTop;
                     if (trackH < 40) trackH = 40;
@@ -544,7 +652,6 @@ namespace TaskbarVolumeScroll
 
                     double pctRatio = Math.Max(0.0, Math.Min(1.0, _displayPercent / 100.0));
 
-                    // Filled vertical bar with smooth gradient (bottom = 0%, top = 100%)
                     if (_hasAudio && pctRatio > 0.005)
                     {
                         int fillH = (int)Math.Round(trackH * pctRatio);
@@ -563,17 +670,15 @@ namespace TaskbarVolumeScroll
                         }
                     }
 
-                    // Glowing white circular draggable thumb
                     if (_hasAudio)
                     {
                         int thumbRadius = _isDragging ? 7 : 6;
-                        int thumbCx = w / 2;
                         int thumbCy = trackBottom - (int)Math.Round(trackH * pctRatio);
                         if (thumbCy < TrackTop + 2) thumbCy = TrackTop + 2;
                         if (thumbCy > trackBottom - 2) thumbCy = trackBottom - 2;
 
-                        Rectangle glowRect = new Rectangle(thumbCx - thumbRadius - 2, thumbCy - thumbRadius - 2, (thumbRadius + 2) * 2, (thumbRadius + 2) * 2);
-                        Rectangle thumbRect = new Rectangle(thumbCx - thumbRadius, thumbCy - thumbRadius, thumbRadius * 2, thumbRadius * 2);
+                        Rectangle glowRect = new Rectangle(sliderCenterX - thumbRadius - 2, thumbCy - thumbRadius - 2, (thumbRadius + 2) * 2, (thumbRadius + 2) * 2);
+                        Rectangle thumbRect = new Rectangle(sliderCenterX - thumbRadius, thumbCy - thumbRadius, thumbRadius * 2, thumbRadius * 2);
 
                         using (SolidBrush glow = new SolidBrush(Color.FromArgb(75, accentTop.R, accentTop.G, accentTop.B)))
                         using (SolidBrush thumbBrush = new SolidBrush(Color.White))
@@ -585,21 +690,22 @@ namespace TaskbarVolumeScroll
                         }
                     }
 
-                    // Bottom app icon / mute button
-                    int iconX = (w - IconSize) / 2;
-                    int iconY = h - IconSize - 6;
-                    Rectangle iconRect = new Rectangle(iconX, iconY, IconSize, IconSize);
-                    if (_cachedIcon != null)
+                    // Bottom main app icon (selected target)
+                    int iconX = sliderCenterX - (MainIconSize / 2);
+                    int iconY = h - MainIconSize - 6;
+                    Rectangle mainIconRect = new Rectangle(iconX, iconY, MainIconSize, MainIconSize);
+                    Bitmap mainBmp = GetIconBitmap(_selectedExePath);
+                    if (mainBmp != null)
                     {
-                        Rectangle haloRect = new Rectangle(iconX - 3, iconY - 3, IconSize + 6, IconSize + 6);
-                        using (SolidBrush haloBrush = new SolidBrush(Color.FromArgb(95, 0, 0, 0)))
+                        Rectangle haloRect = new Rectangle(iconX - 3, iconY - 3, MainIconSize + 6, MainIconSize + 6);
+                        using (SolidBrush haloBrush = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
                         {
                             g.FillEllipse(haloBrush, haloRect);
                         }
-                        g.DrawImage(_cachedIcon, iconRect);
+                        g.DrawImage(mainBmp, mainIconRect);
                         if (_isMuted)
                         {
-                            Rectangle badge = new Rectangle(iconRect.Right - 10, iconRect.Bottom - 10, 11, 11);
+                            Rectangle badge = new Rectangle(mainIconRect.Right - 10, mainIconRect.Bottom - 10, 11, 11);
                             using (SolidBrush b = new SolidBrush(Color.FromArgb(245, 158, 11)))
                             using (Pen p = new Pen(Color.FromArgb(20, 20, 26), 1.4f))
                             {
@@ -611,7 +717,7 @@ namespace TaskbarVolumeScroll
                     }
                     else
                     {
-                        DrawMiniSpeaker(g, iconRect, _isMuted || !_hasAudio);
+                        DrawMiniSpeaker(g, mainIconRect, _isMuted || !_hasAudio);
                     }
                 }
 
@@ -622,8 +728,8 @@ namespace TaskbarVolumeScroll
         private static void DrawMiniSpeaker(Graphics g, Rectangle rect, bool muted)
         {
             Color c = muted ? Color.FromArgb(245, 158, 11) : Color.FromArgb(226, 232, 240);
-            int cx = rect.X;
-            int cy = rect.Y;
+            int cx = rect.X + (rect.Width - 22) / 2;
+            int cy = rect.Y + (rect.Height - 20) / 2;
             Point[] body = new Point[]
             {
                 new Point(cx + 3, cy + 7),
@@ -725,13 +831,37 @@ namespace TaskbarVolumeScroll
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
+            // Check app-switcher icon strip first
+            if (e.Button == MouseButtons.Left)
+            {
+                for (int i = 0; i < _appItems.Count; i++)
+                {
+                    if (_appItems[i].HitRect.Contains(e.Location))
+                    {
+                        if (OnAppSelected != null)
+                        {
+                            OnAppSelected(_appItems[i]);
+                        }
+                        base.OnMouseDown(e);
+                        return;
+                    }
+                }
+            }
+
+            int sliderLeft = _currentPosRect.Width - SliderColumnWidth;
+            if (e.X < sliderLeft)
+            {
+                base.OnMouseDown(e);
+                return;
+            }
+
             if (!_hasAudio)
             {
                 base.OnMouseDown(e);
                 return;
             }
 
-            int iconTop = _currentPosRect.Height - IconSize - 10;
+            int iconTop = _currentPosRect.Height - MainIconSize - 10;
             if (e.Button == MouseButtons.Right || (e.Button == MouseButtons.Left && (e.Y <= 22 || e.Y >= iconTop)))
             {
                 if (OnMuteToggled != null)
@@ -777,7 +907,7 @@ namespace TaskbarVolumeScroll
                     }
                 }
             }
-            else if (_hasAudio)
+            else
             {
                 Cursor = Cursors.Hand;
             }
@@ -820,11 +950,11 @@ namespace TaskbarVolumeScroll
                 _animTimer.Stop();
                 _animTimer.Dispose();
                 _labelFont.Dispose();
-                if (_cachedIcon != null)
+                foreach (Bitmap b in _iconCache.Values)
                 {
-                    _cachedIcon.Dispose();
-                    _cachedIcon = null;
+                    if (b != null) b.Dispose();
                 }
+                _iconCache.Clear();
             }
             base.Dispose(disposing);
         }
